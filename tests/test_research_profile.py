@@ -1,4 +1,5 @@
 import unittest
+import httpx
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -22,6 +23,65 @@ from paper2slides.summary.paper import PaperContent
 
 
 class TestResearchProfile(unittest.TestCase):
+    def test_gateway_timeout_falls_back_to_text_rag_provider(self):
+        class FailingGateway:
+            settings = SimpleNamespace(provider="codex_gateway", model="gpt-6-luna")
+
+            class Chat:
+                class Completions:
+                    def create(self, **kwargs):
+                        raise httpx.ReadTimeout("gateway stalled")
+
+                completions = Completions()
+
+            chat = Chat()
+
+        class WorkingFallback:
+            settings = SimpleNamespace(
+                provider="openai_compatible",
+                model="gpt-oss:120b-cloud",
+                timeout_seconds=77.0,
+            )
+
+            class Chat:
+                class Completions:
+                    def __init__(self):
+                        self.calls = []
+
+                    def create(self, **kwargs):
+                        self.calls.append(kwargs)
+                        return SimpleNamespace(
+                            choices=[SimpleNamespace(
+                                message=SimpleNamespace(content='{"slides": []}')
+                            )]
+                        )
+
+                completions = Completions()
+
+            chat = Chat()
+
+        fallback = WorkingFallback()
+        with patch.dict("os.environ", {
+            "PLANNER_LLM_TIMEOUT_SECONDS": "1",
+            "PLANNER_LLM_FALLBACK_ON_TIMEOUT": "true",
+        }, clear=False), patch(
+            "paper2slides.generator.content_planner.create_llm_client",
+            return_value=fallback,
+        ):
+            planner = ContentPlanner(llm_client=FailingGateway())
+            result = planner._call_multimodal_llm(
+                "Return JSON only.",
+                [{"figure_id": "Figure 1", "caption": "source", "base64": "abc", "mime_type": "image/png"}],
+            )
+
+        self.assertEqual(result, '{"slides": []}')
+        self.assertEqual(len(fallback.chat.completions.calls), 1)
+        self.assertEqual(fallback.chat.completions.calls[0]["timeout"], 77.0)
+        self.assertEqual(
+            fallback.chat.completions.calls[0]["messages"][0]["content"],
+            [{"type": "text", "text": "Return JSON only."}],
+        )
+
     def test_research_profile_has_deeper_default_range_and_custom_bounds(self):
         research = GenerationConfig(
             output_type=OutputType.SLIDES,

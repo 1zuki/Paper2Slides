@@ -169,6 +169,8 @@ CODEX_MODEL="gpt-6-luna"
 
 `PLANNER_LLM_*` affects only the plan stage. RAG and summary continue using `RAG_LLM_*`; blank planner overrides fall back to `CODEX_*` variables. The configured gateway currently accepts text messages but rejects image parts, so leave `PLANNER_LLM_ATTACH_FIGURES="false"`; the planner receives figure IDs and captions, and the local compositor places the actual source figures.
 
+Planner gateway calls use `PLANNER_LLM_TIMEOUT_SECONDS` (default 180 seconds). If `PLANNER_LLM_FALLBACK_ON_TIMEOUT="true"` (the default), a gateway read timeout falls back to the configured RAG provider—for example local Ollama—using a text-only planning request. The fallback uses its own `RAG_LLM_TIMEOUT_SECONDS` setting (default 300 seconds), rather than inheriting the shorter planner timeout. This avoids losing the whole pipeline to a stalled external gateway; configure the RAG provider separately and keep its credentials environment-only.
+
 ### 2. Command Line Usage
 
 ```bash

@@ -4,6 +4,7 @@ Content Planner
 import json
 import base64
 import re
+import os
 from pathlib import Path
 from dataclasses import dataclass, field
 from typing import List, Dict, Any
@@ -138,6 +139,15 @@ class ContentPlanner:
         configured_context_chars = os.getenv("PLANNER_LLM_CONTEXT_CHARS", "")
         self.context_chars = int(configured_context_chars or "10000")
         self.context_chars_explicit = bool(configured_context_chars)
+        self.timeout_seconds = float(
+            os.getenv("PLANNER_LLM_TIMEOUT_SECONDS", "180") or "180"
+        )
+        if self.timeout_seconds <= 0:
+            raise ValueError("PLANNER_LLM_TIMEOUT_SECONDS must be positive.")
+        fallback_setting = os.getenv("PLANNER_LLM_FALLBACK_ON_TIMEOUT", "true")
+        self.fallback_on_timeout = fallback_setting.strip().lower() not in {
+            "0", "false", "no", "off"
+        }
 
         if llm_client is not None:
             self.client = llm_client
@@ -349,61 +359,129 @@ class ContentPlanner:
         """Call multimodal LLM with text and images inline."""
         import logging
         logger = logging.getLogger(__name__)
-        
-        MARKER = "[FIGURE_IMAGES]"
+
+        content = self._build_message_content(text_prompt, figure_images)
+        logger.info(
+            "Calling LLM with %s",
+            f"{len(figure_images)} images" if figure_images else "text only (no images)",
+        )
+
+        try:
+            return self._call_planner_client(
+                self.client,
+                self.model,
+                self.provider_name,
+                content,
+                logger,
+            )
+        except Exception as primary_error:
+            if not (
+                self.provider_name == "codex_gateway"
+                and self.fallback_on_timeout
+                and self._is_timeout_error(primary_error)
+            ):
+                logger.error(f"LLM API call failed: {primary_error}")
+                logger.error(f"Model: {self.model}, Content items: {len(content)}")
+                raise
+
+            logger.warning(
+                "Planner gateway timed out after %.1f seconds; falling back to the RAG text provider.",
+                self.timeout_seconds,
+            )
+            try:
+                fallback_client = create_llm_client(scope="rag")
+                fallback_settings = fallback_client.settings
+                if fallback_settings.provider == "codex_gateway":
+                    raise RuntimeError(
+                        "RAG fallback also resolves to codex_gateway; configure a separate "
+                        "openai_compatible RAG provider or disable the planner gateway."
+                    )
+                # The fallback is deliberately text-only. This supports local
+                # Ollama/text models and lets the local compositor place figures.
+                fallback_content = [{"type": "text", "text": text_prompt}]
+                return self._call_planner_client(
+                    fallback_client,
+                    fallback_settings.model,
+                    fallback_settings.provider,
+                    fallback_content,
+                    logger,
+                    timeout_seconds=getattr(
+                        fallback_settings,
+                        "timeout_seconds",
+                        self.timeout_seconds,
+                    ),
+                )
+            except Exception as fallback_error:
+                logger.error("Planner fallback failed: %s", fallback_error)
+                raise primary_error from fallback_error
+
+    @staticmethod
+    def _is_timeout_error(error: Exception) -> bool:
+        """Recognize transport/client timeout variants without importing SDK internals."""
+        name = error.__class__.__name__.lower()
+        message = str(error).lower()
+        return (
+            isinstance(error, TimeoutError)
+            or "timeout" in name
+            or "timed out" in message
+        )
+
+    @staticmethod
+    def _build_message_content(text_prompt: str, figure_images: List[Dict]) -> List[Dict]:
+        """Build OpenAI-compatible content parts for the primary planner."""
+        marker = "[FIGURE_IMAGES]"
+        if marker not in text_prompt or not figure_images:
+            return [{"type": "text", "text": text_prompt}]
+
+        before, after = text_prompt.split(marker, 1)
         content = []
-        
-        if MARKER in text_prompt and figure_images:
-            # Split prompt and insert images at marker position
-            before, after = text_prompt.split(MARKER, 1)
-            
-            if before.strip():
-                content.append({"type": "text", "text": before})
-            
-            # Insert caption + image for each figure
-            for fig in figure_images:
-                # Caption text
-                if fig['caption']:
-                    caption_text = f"**{fig['figure_id']}**: {fig['caption']}"
-                else:
-                    caption_text = f"**{fig['figure_id']}**"
-                content.append({"type": "text", "text": caption_text})
-                
-                # Base64 image
-                content.append({
-                    "type": "image_url",
-                    "image_url": {
-                        "url": f"data:{fig['mime_type']};base64,{fig['base64']}",
-                        # "detail": "auto",
-                    }
-                })
-            
-            if after.strip():
-                content.append({"type": "text", "text": after})
-            logger.info(f"Calling LLM with {len(figure_images)} images")
-        else:
-            # No marker or no images: text only
-            content.append({"type": "text", "text": text_prompt})
-            logger.info("Calling LLM with text only (no images)")
-        
+        if before.strip():
+            content.append({"type": "text", "text": before})
+        for fig in figure_images:
+            caption = f"**{fig['figure_id']}**"
+            if fig.get("caption"):
+                caption += f": {fig['caption']}"
+            content.append({"type": "text", "text": caption})
+            content.append({
+                "type": "image_url",
+                "image_url": {
+                    "url": f"data:{fig['mime_type']};base64,{fig['base64']}",
+                },
+            })
+        if after.strip():
+            content.append({"type": "text", "text": after})
+        return content
+
+    def _call_planner_client(
+        self,
+        client,
+        model,
+        provider_name,
+        content,
+        logger,
+        timeout_seconds=None,
+    ) -> str:
+        """Make one planner request with the configured timeout."""
+        timeout_seconds = timeout_seconds or self.timeout_seconds
         try:
             logger.info(
                 "Calling %s/%s with max_tokens=%s",
-                self.provider_name,
-                self.model,
+                provider_name,
+                model,
                 self.max_tokens,
             )
-            response = self.client.chat.completions.create(
-                model=self.model,
+            response = client.chat.completions.create(
+                model=model,
                 messages=[{"role": "user", "content": content}],
                 max_tokens=self.max_tokens,
+                timeout=timeout_seconds,
             )
             result = response.choices[0].message.content or ""
             logger.info(f"LLM returned {len(result)} characters")
             return result
         except Exception as e:
             logger.error(f"LLM API call failed: {e}")
-            logger.error(f"Model: {self.model}, Content items: {len(content)}")
+            logger.error(f"Model: {model}, Content items: {len(content)}")
             raise
     
     def _parse_sections(self, llm_response: str, is_slides: bool = True) -> List[Section]:

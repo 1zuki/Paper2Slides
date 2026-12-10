@@ -24,6 +24,7 @@ class LLMSettings:
     base_url: Optional[str]
     model: str
     api_style: str
+    timeout_seconds: float = 300.0
 
 
 def get_llm_settings(scope: str = "rag") -> LLMSettings:
@@ -37,6 +38,22 @@ def get_llm_settings(scope: str = "rag") -> LLMSettings:
     scope = scope.strip().lower()
     if scope not in {"rag", "planner"}:
         raise ValueError("LLM scope must be 'rag' or 'planner'.")
+
+    timeout_name = (
+        "PLANNER_LLM_TIMEOUT_SECONDS"
+        if scope == "planner"
+        else "RAG_LLM_TIMEOUT_SECONDS"
+    )
+    configured_timeout = os.getenv(
+        timeout_name,
+        os.getenv("CODEX_TIMEOUT_SECONDS", "300"),
+    )
+    try:
+        timeout_seconds = float(configured_timeout or "300")
+    except ValueError as exc:
+        raise ValueError(f"{timeout_name} must be a positive number of seconds.") from exc
+    if timeout_seconds <= 0:
+        raise ValueError(f"{timeout_name} must be a positive number of seconds.")
 
     planner_provider = os.getenv("PLANNER_LLM_PROVIDER", "").strip().lower()
     provider = (
@@ -67,7 +84,7 @@ def get_llm_settings(scope: str = "rag") -> LLMSettings:
                 "CODEX_BASE_URL, and CODEX_MODEL (or planner-specific overrides)."
             )
         base_url = configured_url if configured_url.endswith("/v1") else f"{configured_url}/v1"
-        return LLMSettings(provider, api_key, base_url, model, "responses")
+        return LLMSettings(provider, api_key, base_url, model, "responses", timeout_seconds)
 
     if provider != "openai_compatible":
         raise ValueError(
@@ -101,6 +118,7 @@ def get_llm_settings(scope: str = "rag") -> LLMSettings:
             else os.getenv("LLM_MODEL", "gpt-4o-mini")
         ),
         api_style=api_style,
+        timeout_seconds=timeout_seconds,
     )
 
 
@@ -223,11 +241,7 @@ class LLMClient:
         request.pop("seed", None)
         request.pop("stream", None)
         configured_timeout = request.pop("timeout", None)
-        timeout_seconds = float(
-            configured_timeout
-            or os.getenv("CODEX_TIMEOUT_SECONDS", "300")
-            or "300"
-        )
+        timeout_seconds = float(configured_timeout or self.settings.timeout_seconds)
         payload: Dict[str, Any] = {
             "model": model,
             "messages": messages,
